@@ -54,7 +54,16 @@ does not expose VRAM, OAM, or CGRAM yet.
 Generate new headless checkpoints with `--save-state` or keep using the
 matching BizHawk core to open the original state.
 
-## Atrapalhância: yellow bananas are fatal
+## Atrapalhância: toggle normal yellow-banana damage in BizHawk
+
+Use the clean ROM and follow the [BizHawk setup and reward integration](bizhawk/README.md).
+Yellow bananas use the same damage interaction as an enemy. The effect starts
+off and can be turned on or off while the game is running.
+
+## Historical prototype: fatal yellow-banana IPS
+
+This always-on prototype is **not** the recommended Atrapalhância. Keep it
+separate from the clean ROM used for the toggle.
 
 ```sh
 python3 headless-cli/banana_damage.py "$ROM" /tmp/dkc3-banana-damage.ips
