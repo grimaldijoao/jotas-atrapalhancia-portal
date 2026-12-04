@@ -1,0 +1,7 @@
+__pycache__/
+*.sfc
+*.smc
+*.state
+*.State
+*.srm
+*.ips
