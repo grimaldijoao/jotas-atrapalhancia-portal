@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="EmuHawk" HintPath="$(BizHawkDir)/EmuHawk.exe" Private="false" />
+    <Reference Include="AtrapalhanciasBase" HintPath="$(BizHawkDir)/dll/AtrapalhanciasBase.dll" Private="false" />
+    <Reference Include="BizHawk.Client.Common" HintPath="$(BizHawkDir)/dll/BizHawk.Client.Common.dll" Private="false" />
+    <Reference Include="BizHawk.Emulation.Common" HintPath="$(BizHawkDir)/dll/BizHawk.Emulation.Common.dll" Private="false" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+  </ItemGroup>
+</Project>

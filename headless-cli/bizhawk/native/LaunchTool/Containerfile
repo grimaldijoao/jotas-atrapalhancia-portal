@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y --setopt=install_weak_deps=False install mono-core mono-winforms libgdiplus sdl2-compat openal-soft libX11 libXext libXrender libXi libXcursor libXrandr mesa-libGL mesa-dri-drivers pulseaudio-libs alsa-lib libXinerama xorg-x11-server-Xvfb dejavu-sans-fonts && dnf clean all
