@@ -2,7 +2,12 @@
 
 **Use the original USA (En,Fr) ROM (SHA-1 `D737E90D91DBA8620FD5C2985EB6FF2CDA7F23F9`).** No IPS, patched ROM, or savestate is required. The effect starts off. Turn it on to make an increase in the banana counter cause a normal enemy hit. This is the original Atrapalhâncias RAM-watching pattern, not an instruction hook. Two Kongs become one without spending a life. With one Kong left, a vulnerable hit costs a life. The native hit sequence, invulnerability, and the original banana pickup are preserved. Turning the effect off affects future pickups only.
 
-## Try it in BizHawk without Twitch
+## Native module (recommended)
+
+See the [native .ATRAPALHANCIA package](native/README.md) for the compiled
+module's installation roles, test and reproducible build. It does not need Lua.
+
+## Optional Lua prototype
 
 1. Open the **clean** ROM in BizHawk. The script needs normal frame ticks and writable 128 KiB SNES WRAM, not a specific core.
 2. Open **Tools → Lua Console** and open `dkc3_banana_damage.lua`.

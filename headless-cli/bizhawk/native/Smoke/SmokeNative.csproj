@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="AtrapalhanciasBase" HintPath="$(BizHawkLibDir)/AtrapalhanciasBase.dll" />
+    <Reference Include="BizHawk.Client.Common" HintPath="$(BizHawkLibDir)/BizHawk.Client.Common.dll" />
+    <Reference Include="BizHawk.Emulation.Common" HintPath="$(BizHawkLibDir)/BizHawk.Emulation.Common.dll" />
+    <Reference Include="BizHawk.Common" HintPath="$(BizHawkLibDir)/BizHawk.Common.dll" />
+    <Reference Include="BizHawk.Emulation.Cores" HintPath="$(BizHawkLibDir)/BizHawk.Emulation.Cores.dll" />
+  </ItemGroup>
+</Project>
