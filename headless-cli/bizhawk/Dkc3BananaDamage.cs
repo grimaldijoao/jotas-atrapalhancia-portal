@@ -6,117 +6,98 @@ using BizHawk.Emulation.Common;
 namespace Atrapalhancias
 {
     // Add to the existing DKC3 mod project, not the portal server project.
-    internal sealed class Dkc3BananaDamage : IDisposable
+    internal sealed class Dkc3BananaDamage
     {
         internal const string CleanHash = "D737E90D91DBA8620FD5C2985EB6FF2CDA7F23F9";
-        private static readonly uint[] Pickups = { 0xB7EC9B, 0xBBCFFF, 0xBBD03F };
-        private readonly List<MemoryCallbackDelegate> hooks = new List<MemoryCallbackDelegate>();
-        private readonly IMemoryCallbackSystem callbacks;
-        private readonly MemoryDomain ram;
-        private readonly byte[] stateFlags = new byte[0x78];
-
-        // 1 enables and 0 disables. A Twitch websocket callback only changes this
-        // value; every emulated WRAM access still happens on the emulation thread.
-        private int enabled;
-        private int disposed;
+        private readonly IEmulator emulator;
+        private readonly Watcher watcher;
+        private int requests;
+        private int appliedRequests;
 
         internal Dkc3BananaDamage(IEmulator emulator, string gameHash)
         {
             if (!string.Equals(gameHash, CleanHash, StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("Load the clean DKC3 USA (En,Fr) ROM.", nameof(gameHash));
+                throw new ArgumentException("Load the clean DKC3 USA (En/Fr) ROM.", nameof(gameHash));
 
-            var debugger = emulator.ServiceProvider.GetService<IDebuggable>();
             var memory = emulator.ServiceProvider.GetService<IMemoryDomains>();
-            callbacks = debugger == null ? null : debugger.MemoryCallbacks;
-            if (memory == null || !memory.Has("WRAM") || !memory.HasSystemBus ||
-                callbacks == null || !callbacks.ExecuteCallbacksAvailable ||
-                Array.IndexOf(callbacks.AvailableScopes, "System Bus") < 0)
-                throw new NotSupportedException("Use a BizHawk SNES core with System Bus execute callbacks (BSNES).");
+            var ram = memory == null ? null : memory.Has("WRAM") ? memory["WRAM"]
+                : memory.Has("Work RAM") ? memory["Work RAM"] : memory.MainMemory;
+            if (ram == null || ram.Size != 0x20000 || !ram.Writable)
+                throw new NotSupportedException("Banana Damage needs writable 128 KiB SNES WRAM.");
 
-            ram = memory["WRAM"];
-            for (var i = 0; i < stateFlags.Length; i++)
-                stateFlags[i] = memory.SystemBus.PeekByte(0xF8A193 + 4 * i);
-
+            this.emulator = emulator;
+            watcher = new Watcher(addr => ram.PeekUshort(addr, false),
+                (addr, value) => ram.PokeUshort(addr, value, false));
         }
 
-        // Call once per frame on the emulator thread. The disabled effect installs
-        // no CPU execute hooks and does not slow down normal gameplay.
-        internal void SyncOnEmulatorThread()
+        // Twitch's websocket callback changes a flag only. The emulator thread owns WRAM.
+        internal bool Toggle() => (Interlocked.Increment(ref requests) & 1) != 0;
+        internal void Reset() => watcher.Reset();
+
+        internal void TickOnEmulatorThread()
         {
-            if (Volatile.Read(ref disposed) != 0) return;
-            if (Volatile.Read(ref enabled) == 0)
+            int requested = Volatile.Read(ref requests);
+            if (requested != appliedRequests)
             {
-                RemoveHooks();
-                return;
+                watcher.Reset();
+                appliedRequests = requested;
             }
-            if (hooks.Count != 0) return;
+            watcher.Tick(emulator.Frame, (requested & 1) != 0);
+        }
 
-            try
+        internal sealed class Watcher
+        {
+            // Bit 0 of the clean ROM's Kong-state table rejects new normal interactions.
+            private static readonly HashSet<int> LockedStates = new HashSet<int>
             {
-                foreach (var address in Pickups)
-                {
-                    var pc = address;
-                    MemoryCallbackDelegate hook = (hit, _, __) => { if (hit == pc) Pickup(); };
-                    callbacks.Add(new MemoryCallback("System Bus", MemoryCallbackType.Execute,
-                        "DKC3 Banana Damage", hook, pc, null));
-                    hooks.Add(hook);
-                }
+                0x00, 0x0D, 0x1A, 0x1B, 0x1E, 0x1F, 0x20, 0x22, 0x32, 0x36, 0x5C, 0x5D,
+                0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77
+            };
+            private readonly Func<int, ushort> read;
+            private readonly Action<int, ushort> write;
+            private bool hasPrevious;
+            private int lastFrame, lastLevel, lastCount, lastLives;
+
+            internal Watcher(Func<int, ushort> read, Action<int, ushort> write)
+            {
+                this.read = read;
+                this.write = write;
             }
-            catch
+
+            internal void Reset() => hasPrevious = false;
+
+            private static int Count(ushort bcd)
             {
-                SetEnabled(false);
-                RemoveHooks();
-                throw;
+                int hundreds = bcd >> 8, tens = (bcd >> 4) & 15, ones = bcd & 15;
+                return hundreds > 1 || tens > 9 || ones > 9 ? -1 : hundreds * 100 + tens * 10 + ones;
             }
-        }
 
-        internal void SetEnabled(bool value) => Volatile.Write(ref enabled, value ? 1 : 0);
-        internal bool Toggle()
-        {
-            int oldValue, newValue;
-            do
+            internal bool Tick(int frame, bool enabled)
             {
-                oldValue = Volatile.Read(ref enabled);
-                newValue = oldValue ^ 1;
-            } while (Interlocked.CompareExchange(ref enabled, newValue, oldValue) != oldValue);
-            return newValue != 0;
-        }
+                if (!enabled) { Reset(); return false; }
+                ushort kong = read(0x04F9);
+                if ((kong != 0x0878 && kong != 0x08E6) || (read(0x05AF) & 0x2001) != 0)
+                { Reset(); return false; }
 
-        private void Pickup()
-        {
-            if (Volatile.Read(ref enabled) == 0) return;
-            TryQueueEnemyHit(addr => ram.PeekUshort(addr, false),
-                (addr, value) => ram.PokeUshort(addr, value, false),
-                state => stateFlags[state]);
-        }
+                int bananas = Count(read(0x05D3)), lives = read(0x05D5), level = read(0x00C0);
+                if (bananas < 0) { Reset(); return false; }
+                bool wrapped = lastCount >= 90 && lastCount < 100 && bananas <= 30 && lives == lastLives + 1;
+                bool gained = hasPrevious && lastFrame + 1 == frame && lastLevel == level &&
+                    (bananas > lastCount || wrapped);
+                hasPrevious = true;
+                lastFrame = frame;
+                lastLevel = level;
+                lastCount = bananas;
+                lastLives = lives;
+                if (!gained) return false;
 
-        // Kept separate from BizHawk services so a headless test can feed real WRAM.
-        internal static bool TryQueueEnemyHit(Func<int, ushort> read, Action<int, ushort> write,
-            Func<int, byte> readStateFlags)
-        {
-            ushort kong = read(0x04F9);
-            if (kong != 0x0878 && kong != 0x08E6) return false;
-            ushort state = read(kong + 0x38);
-            if ((read(0x05AF) & 0x2001) != 0 || state >= 0x78 ||
-                (readStateFlags(state) & 1) != 0 || (read(kong + 0x3A) & 0x0100) != 0 ||
-                read(0x00CA) != 0 || read(0x17C6) >= 0x23) return false;
-
-            write(0x17C8, kong); // native collision payload: target the leader
-            write(0x17C6, 0x0023); // normal enemy damage, not the fatal $2C interaction
-            return true;
-        }
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            SetEnabled(false);
-            RemoveHooks();
-        }
-
-        private void RemoveHooks()
-        {
-            foreach (var hook in hooks) callbacks.Remove(hook);
-            hooks.Clear();
+                ushort state = read(kong + 0x38);
+                if (state >= 0x78 || LockedStates.Contains(state) || (read(kong + 0x3A) & 0x0100) != 0 ||
+                    read(0x00CA) != 0 || read(0x17C6) >= 0x23) return false;
+                write(0x17C8, kong);
+                write(0x17C6, 0x0023);
+                return true;
+            }
         }
     }
 }

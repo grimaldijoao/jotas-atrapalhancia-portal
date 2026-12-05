@@ -1,66 +1,117 @@
-"""Exercise BizHawk Lua pickup logic using real SNES frames, with no screenshots."""
-import ctypes as C, sys, tempfile, hashlib
+"""Exercise the BizHawk Lua watcher against synthetic edge cases and stock libretro."""
+import argparse
+import ctypes as C
+import hashlib
+import tempfile
 from pathlib import Path
+
 from lupa import LuaRuntime
 from snes_cli import Core, core_diagnostics
 
-core_path, rom_path, script = map(Path,sys.argv[1:4])
-rom = rom_path.read_bytes()
-assert hashlib.sha256(rom).hexdigest() == '2277a2d8dddb01fe5cb0ae9a0fa225d42b3a11adccaeafa18e3c339b3794a32b'
-lua = LuaRuntime()
-effect = lua.execute(script.read_text())
-assert list(effect.pickups.values()) == [0xb7ec9b,0xbbcfff,0xbbd03f]
 
-def run(path, mode, stage):
-    seen=[]; first=None; snapshot=None; out={}
-    with core_diagnostics(), Core(core_path,path) as c:
-        base = c._fn("retro_get_memory_data", C.c_void_p, C.c_uint)(2)
+def unit_cases(effect):
+    active = 0x0878
+    ram = {0x04F9: active, active + 0x38: 2, 0x05D5: 5}
+    watcher = effect.new(lambda addr: ram.get(addr, 0), ram.__setitem__)
+    tick = watcher.tick
+    ram[0x05D3] = 0x08
+    assert not tick(1, False)
+    ram[0x05D3] = 0x09
+    assert not tick(2, True)  # enabling only takes a baseline
+    ram[0x05D3] = 0x10
+    assert tick(3, True) and ram[0x17C6] == 0x23 and ram[0x17C8] == active
+    ram[0x17C6] = 0
+    assert not tick(4, True)  # no double-fire
+    ram[0x05D3] = 0x12
+    ram[active + 0x3A] = 0x0100
+    assert not tick(5, True)  # invulnerable; do not defer the hit
+    ram[active + 0x3A] = 0
+    assert not tick(6, True)
+    ram[0x00C0] = 0x46
+    ram[0x05D3] = 0x50
+    assert not tick(7, True)  # level change
+    ram[0x05D3] = 0x90
+    assert not tick(4, True)  # rewind/nonconsecutive frame
+    watcher.reset()
+    ram[0x05D3] = 0x99
+    assert not tick(5, True)  # explicitly loaded state
+    ram[0x05D3] = 0x00
+    ram[0x05D5] = 6
+    assert tick(6, True)  # 99→00 accompanied by an extra life
+    ram[0x17C6] = 0x2C
+    ram[0x05D3] = 0x01
+    assert not tick(7, True) and ram[0x17C6] == 0x2C
+    ram[0x17C6] = 0
+    ram[0x05D3] = 0x15
+    assert not tick(8, False) and ram[0x17C6] == 0
+    assert not tick(9, True)  # no damage from gains while off
+    print("PASS: BCD rollover, toggle, immunities, duplicate samples, level changes and rewind")
+
+
+def replay(core_path, rom_path, effect, stage, mode):
+    with core_diagnostics(), Core(core_path, rom_path) as core:
+        base = core._fn("retro_get_memory_data", C.c_void_p, C.c_uint)(2)
         ram = (C.c_uint8 * 0x20000).from_address(base)
-        def rd(a): return ram[a]+256*ram[a+1]
-        def wr(a,v): ram[a],ram[a+1]=v&255,v>>8
-        def snap():
-            active=rd(0x4f9)
-            return dict(level=rd(0xc0), flags=rd(0x5af), lives=rd(0x5d5), leader=active,
-                        flags_a=rd(active+0x3a), state=rd(active+0x38),
-                        banana=rd(0x5d3), pending=rd(0x17c6))
-        @C.CFUNCTYPE(None, C.c_uint)
-        def hook(pc):
-            nonlocal first, snapshot
-            if pc == 0xB89302:
-                seen.append((n, 'native23'))
-                return
-            if stage is not None and rd(0xc0)!=stage: return
-            if first is None:
-                first=n; snapshot=snap()
-                assert snapshot['flags'] & 0x4000, snapshot
-                if mode=='single':
-                    wr(0x5af, rd(0x5af)&~0x4000) # fixture: enter pickup with one Kong
-                if mode=='invulnerable':
-                    addr=rd(0x4f9)+0x3a
-                    wr(addr,rd(addr)|0x0100)  # fixture: protected from enemy collision
-            if mode!='disabled' and n==first:
-                seen.append((n,hex(pc),effect.on_pickup(rd,wr,lambda addr:rom[addr])))
-        c._fn("retro_dkc3_set_exec_probe",None,type(hook))(hook)
-        for n in range(1,5001):
-            c.step(0)
-            if first is not None and n in (first,first+4,first+30,first+65,first+120):
-                out[n-first]=snap()
-            if first is not None and n==first+120: break
-    return first,snapshot,out,seen[:35]
 
-with tempfile.TemporaryDirectory() as d:
-    for stage in (None,0x25):
-        p=Path(d)/'dkc3.sfc'
-        image=bytearray(rom)
-        if stage:
-            image[0x3e8406:0x3e8426]=bytes.fromhex('be88')*16
-        p.write_bytes(image)
-        results={mode:run(p,mode,stage) for mode in ('disabled','enabled','single','invulnerable')}
-        off, on, single, protected = (results[k] for k in ('disabled','enabled','single','invulnerable'))
-        assert all(x[0] == off[0] and x[1] == off[1] and x[2][0]['banana'] == off[2][0]['banana'] for x in results.values())
-        assert off[2][120]['flags'] & 0x4000 and not off[3], off
-        assert not (on[2][120]['flags'] & 0x4000) and on[2][120]['lives'] == 5 and on[2][120]['leader'] != on[1]['leader'], on
-        assert any(ev[1] == 'native23' for ev in on[3]), on
-        assert single[2][4]['flags'] & 0x2000 and single[2][120]['lives'] == 4, single
-        assert protected[2][120]['flags'] & 0x4000 and protected[2][120]['lives'] == 5 and protected[3][0][2] is False, protected
-        print(f"PASS: level ${off[1]['level']:02X}, frame {off[0]}, trigger {on[3][0][1]}; two Kongs/off/invulnerable: 5 lives; one Kong: 4 lives", flush=True)
+        def read(addr):
+            return ram[addr] + 256 * ram[addr + 1]
+
+        def write(addr, value):
+            ram[addr], ram[addr + 1] = value & 255, value >> 8
+
+        def snapshot():
+            active = read(0x04F9)
+            return (read(0x05D3), read(0x05D5), read(0x05AF), active, read(active + 0x38))
+
+        watch = effect.new(read, write)
+        previous, first, before_hit, queued = None, None, None, []
+        for frame in range(1, 5100):
+            core.step(0)
+            current = snapshot()
+            eligible = read(0x00C0) == stage and current[3] in (0x0878, 0x08E6)
+            if first is None and eligible and previous and current[0] > previous[0] and current[2] & 0x4000:
+                first, before_hit = frame, current
+                if mode == 'single':
+                    write(0x05AF, current[2] & ~0x4000)  # one-Kong fixture
+                if mode == 'invulnerable':
+                    write(current[3] + 0x3A, read(current[3] + 0x3A) | 0x0100)
+            # Turn it off immediately after the first observed pickup to isolate the hit.
+            if watch.tick(frame, eligible and mode != 'off' and (first is None or frame == first)):
+                queued.append(frame)
+                assert read(0x17C6) == 0x23
+            if first is not None and frame == first + 120:
+                return first, before_hit, snapshot(), queued
+            previous = current
+    raise AssertionError(f"No banana found in stage {stage}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("core", type=Path)
+    parser.add_argument("rom", type=Path)
+    args = parser.parse_args()
+    effect = LuaRuntime().execute(Path(__file__).with_name("dkc3_banana_damage.lua").read_text())
+    unit_cases(effect)
+    original = args.rom.read_bytes()
+    assert hashlib.sha256(original).hexdigest() == "2277a2d8dddb01fe5cb0ae9a0fa225d42b3a11adccaeafa18e3c339b3794a32b"
+    with tempfile.TemporaryDirectory() as workspace:
+        for stage in (0x28, 0x25):
+            rom = Path(workspace) / "DKC3.sfc"
+            image = bytearray(original)
+            if stage == 0x25:
+                image[0x3E8406:0x3E8426] = bytes.fromhex("be88") * 16  # choose Lakeside attract replay
+            rom.write_bytes(image)
+            off, on, single, protected = (
+                replay(args.core, rom, effect, stage, mode)
+                for mode in ("off", "on", "single", "invulnerable")
+            )
+            assert all(run[:2] == off[:2] for run in (on, single, protected))
+            assert off[2][1] == 5 and off[2][2] & 0x4000 and not off[3], off
+            assert on[3] == [on[0]] and on[2][1] == 5 and not (on[2][2] & 0x4000) and on[2][3] != on[1][3], on
+            assert single[3] == [single[0]] and single[2][1] == 4 and single[2][2] & 0x2000, single
+            assert protected[2][1] == 5 and protected[2][2] & 0x4000 and not protected[3], protected
+            print(f"PASS: stage ${stage:02X}, pickup frame {on[0]}, both Kongs: 5 lives, last Kong: 4, off and invulnerable: no hit")
+
+
+if __name__ == "__main__":
+    main()

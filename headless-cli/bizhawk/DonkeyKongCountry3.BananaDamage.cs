@@ -22,18 +22,22 @@ namespace Atrapalhancias
             }
             catch (NotSupportedException)
             {
-                MainForm.AddOnScreenMessage("Bananas perigosas: use o núcleo BSNES.", Color.White);
+                MainForm.AddOnScreenMessage("Bananas perigosas: WRAM indisponível.", Color.White);
             }
         }
 
         private static void UninstallBananaDamage()
         {
             BeforeFrameUpdate -= UpdateBananaDamage;
-            Interlocked.Exchange(ref bananaDamage, null)?.Dispose();
+            Interlocked.Exchange(ref bananaDamage, null);
         }
 
         private static void UpdateBananaDamage()
-            => Volatile.Read(ref bananaDamage)?.SyncOnEmulatorThread();
+            => Volatile.Read(ref bananaDamage)?.TickOnEmulatorThread();
+
+        // Optional: call from the emulator thread after loading a savestate.
+        private static void ResetBananaDamageAfterStateLoad()
+            => Volatile.Read(ref bananaDamage)?.Reset();
 
         // AtrapalhanciaListener invokes the public static Task method when it
         // receives atrapalhancia/bananadamagetoggle/... via the portal protocol.

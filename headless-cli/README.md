@@ -57,8 +57,9 @@ matching BizHawk core to open the original state.
 ## Atrapalhância: toggle normal yellow-banana damage in BizHawk
 
 Use the clean ROM and follow the [BizHawk setup and reward integration](bizhawk/README.md).
-Yellow bananas use the same damage interaction as an enemy. The effect starts
-off and can be turned on or off while the game is running.
+Banana-count gains queue the same damage interaction as an enemy. The effect
+starts off and can be turned on or off while the game is running. It uses
+only per-frame WRAM reads/writes, not a core-specific instruction hook.
 
 ## Historical prototype: fatal yellow-banana IPS
 
