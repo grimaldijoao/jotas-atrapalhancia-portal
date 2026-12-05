@@ -21,7 +21,8 @@ namespace JotasAtrapalhanciaPortal
 
         static void Main(string[] args)
         {
-            SocketManager.Initialize();
+            bool localTesting = args.Contains("--local", StringComparer.Ordinal);
+            SocketManager.Initialize(localTesting);
 
             HttpServer.OnSocketCreationRequested += HttpServer_OnSocketCreationRequested;
 
@@ -29,7 +30,8 @@ namespace JotasAtrapalhanciaPortal
 
             HttpServer.OnTwitchRewardPayload += HttpServer_OnTwitchRewardPayload;
 
-            HttpServer.Run(new FirebaseAuthHandler(), SocketManager.SocketServer, TwitchSecret);
+            HttpServer.Run(localTesting ? null : new FirebaseAuthHandler(),
+                SocketManager.SocketServer, TwitchSecret, localTesting);
 
             Console.ReadLine();
         }

@@ -87,7 +87,8 @@ namespace Headless.AtrapalhanciaHandler
         private const string url = "http://+:8000/";
         private CancellationTokenSource CancellationToken = new CancellationTokenSource();
 
-        private ITokenDecoder TokenDecoder;
+        private ITokenDecoder? TokenDecoder;
+        private readonly bool localTesting;
         private HttpListener? listener;
         private WebSocketServer SocketServer;
         private string WebhookSecret;
@@ -99,11 +100,13 @@ namespace Headless.AtrapalhanciaHandler
         public static event EventHandler<string>? OnSocketCreationRequested;
         public static event Action<TwitchRewardPayload> OnTwitchRewardPayload;
 
-        private string twitch_client_secret = File.ReadAllText("client_secret.txt");
+        private readonly string twitch_client_secret;
 
-        public HttpServer(ITokenDecoder tokenDecoder, WebSocketServer socketServer, string webhookSecret)
+        public HttpServer(ITokenDecoder? tokenDecoder, WebSocketServer socketServer, string webhookSecret, bool localTesting = false)
         {
-            TokenDecoder = tokenDecoder;
+            this.localTesting = localTesting;
+            TokenDecoder = localTesting ? null : tokenDecoder ?? throw new ArgumentNullException(nameof(tokenDecoder));
+            twitch_client_secret = localTesting ? string.Empty : File.ReadAllText("client_secret.txt");
             SocketServer = socketServer;
             WebhookSecret = webhookSecret;
         }
@@ -197,6 +200,25 @@ namespace Headless.AtrapalhanciaHandler
                         {
                             resp.StatusCode = 403;
                             resp.Close();
+                            return;
+                        }
+                    }
+
+                    if (localTesting)
+                    {
+                        string path = req.Url!.AbsolutePath;
+                        if (req.RemoteEndPoint == null || !IPAddress.IsLoopback(req.RemoteEndPoint.Address) ||
+                            req.HttpMethod != "GET" ||
+                            !(path == "/health" || path.StartsWith("/hash/", StringComparison.Ordinal) ||
+                              path.StartsWith("/atrapalhancia/", StringComparison.Ordinal) ||
+                              path.StartsWith("/request-socket/", StringComparison.Ordinal)))
+                        {
+                            RespondJSON(ref resp, NotFound(), HttpStatusCode.NotFound);
+                            return;
+                        }
+                        if (path == "/health")
+                        {
+                            RespondJSON(ref resp, GetJSON(new { status = "ok", mode = "local" }));
                             return;
                         }
                     }
@@ -365,7 +387,7 @@ namespace Headless.AtrapalhanciaHandler
                     if (req.HttpMethod == "POST" && req.Url.AbsolutePath.StartsWith("/twitch/register"))
                     {
                         var requestBody = GetRequestBodyJSON(req);
-                        var claims = TokenDecoder.DecodeToken(requestBody["token"]);
+                        var claims = TokenDecoder!.DecodeToken(requestBody["token"]);
 
                         if (claims["user_id"] != null)
                         {
@@ -454,7 +476,7 @@ namespace Headless.AtrapalhanciaHandler
                         var guid = connectUrlSplit.ElementAt(2);
 
                         var requestBody = GetRequestBodyJSON(req);
-                        var claims = TokenDecoder.DecodeToken(requestBody["token"]);
+                        var claims = TokenDecoder!.DecodeToken(requestBody["token"]);
 
                         var broadcaster = Broadcaster.GetInstance(claims["user_id"]);
 
@@ -528,20 +550,21 @@ namespace Headless.AtrapalhanciaHandler
             listener = null;
         }
 
-        public static void Run(ITokenDecoder tokenDecoder, WebSocketServer socketServer, string webhookSecret)
+        public static void Run(ITokenDecoder? tokenDecoder, WebSocketServer socketServer, string webhookSecret, bool localTesting = false)
         {
-            using (HttpServer server = new HttpServer(tokenDecoder, socketServer, webhookSecret))
+            using (HttpServer server = new HttpServer(tokenDecoder, socketServer, webhookSecret, localTesting))
             {
                 server.listener = new HttpListener();
-                server.listener.Prefixes.Add(url);
+                string listenUrl = localTesting ? "http://127.0.0.1:18000/" : url;
+                server.listener.Prefixes.Add(listenUrl);
                 server.listener.Start();
 
                 var fileUpdateBroadcaster = new AtrapalhanciaFileUpdateBroadcaster();
                 fileUpdateBroadcaster.Watch();
 
-                SQLite.Initialize();
+                if (!localTesting) SQLite.Initialize();
 
-                Console.WriteLine("Listening for http connections on {0}", url);
+                Console.WriteLine("Listening for http connections on {0}", listenUrl);
 
                 Task listenTask = server.HandleIncomingConnections();
 

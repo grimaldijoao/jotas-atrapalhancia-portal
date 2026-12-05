@@ -203,9 +203,9 @@ namespace Headless.AtrapalhanciaHandler
             }
         }
 
-        public void Initialize()
+        public void Initialize(bool localTesting = false)
         {
-			SocketServer = WebSocketServer.Listen();
+			SocketServer = WebSocketServer.Listen(localTesting);
         }
     }
 }

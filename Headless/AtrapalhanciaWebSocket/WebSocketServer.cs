@@ -358,10 +358,10 @@ namespace AtrapalhanciaWebSocket
 
         }
 
-        private async Task StartListening()
+        private async Task StartListening(bool localTesting)
         {
-            string ip = "0.0.0.0";
-            int port = 5000;
+            string ip = localTesting ? "127.0.0.1" : "0.0.0.0";
+            int port = localTesting ? 15000 : 5000;
             var server = new TcpListener(IPAddress.Parse(ip), port);
 
             server.Start();
@@ -375,11 +375,11 @@ namespace AtrapalhanciaWebSocket
             }
         }
 
-        public static WebSocketServer Listen()
+        public static WebSocketServer Listen(bool localTesting = false)
         {
             var server = new WebSocketServer();
 
-            server.StartListening();
+            server.StartListening(localTesting);
 
             return server;
         }
