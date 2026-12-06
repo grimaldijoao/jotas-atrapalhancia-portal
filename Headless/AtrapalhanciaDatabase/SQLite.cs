@@ -1,4 +1,4 @@
-﻿using AtrapalhanciaDatabase.Tables;
+using AtrapalhanciaDatabase.Tables;
 using System.Data.SQLite;
 using System.Reflection;
 
@@ -22,6 +22,7 @@ namespace AtrapalhanciaDatabase
     public class SQLite
     {
         private static bool initialized = false;
+        private static readonly object connectionLock = new();
 
         //? Only one reader at a time and one writer at a time, this is a real file shared by a single machine, dont forget this.
         private static SQLiteConnection connection = new SQLiteConnection("Data Source=atrapalhancia.sqlite; Version=3; Cache=Shared;");
@@ -71,7 +72,7 @@ namespace AtrapalhanciaDatabase
             {
                 try
                 {
-                    action(connection);
+                    lock (connectionLock) action(connection);
                     return;
                 }
                 catch (SQLiteException ex) when (ex.Message.Contains("database is locked") && attempt < maxRetries - 1)
@@ -94,8 +95,7 @@ namespace AtrapalhanciaDatabase
             {
                 try
                 {
-                    T result = func(connection);
-                    return result;
+                    lock (connectionLock) return func(connection);
                 }
                 catch (SQLiteException ex) when (ex.Message.Contains("database is locked") && attempt < maxRetries - 1)
                 {

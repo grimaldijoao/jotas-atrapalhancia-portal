@@ -1,4 +1,4 @@
-﻿namespace AtrapalhanciaWebSocket
+namespace AtrapalhanciaWebSocket
 {
     public abstract class BaseServiceBehavior : IServiceBehaviorEventsInvoker
     {
@@ -19,9 +19,12 @@
             OnMessageEvent += (_, message) => OnMessage(message);
         }
 
+        public Task SendMessageAsync(string message) => send(message);
+
         public async void SendAsync(string message)
         {
-            await send(message);
+            try { await SendMessageAsync(message); }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or System.Net.WebSockets.WebSocketException) { }
         }
 
         public void Close()

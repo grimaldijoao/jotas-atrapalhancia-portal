@@ -1,5 +1,4 @@
-﻿using System.Reflection;
-using TwitchLib.Api.Helix.Models.ChannelPoints.CreateCustomReward;
+using System.Reflection;
 
 namespace Headless.Shared.Abstractions
 {
@@ -7,21 +6,19 @@ namespace Headless.Shared.Abstractions
     {
         private static Assembly? CurrentDomain_AssemblyResolve(object? sender, ResolveEventArgs args)
         {
-            var assembly = ((AppDomain)sender).GetAssemblies().FirstOrDefault(x => x.FullName == args.Name);
-            return assembly;
+            return AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(x => x.FullName == args.Name);
         }
+
+        static BaseAtrapalhanciaBuilder() => AppDomain.CurrentDomain.AssemblyResolve += CurrentDomain_AssemblyResolve;
 
         protected virtual IEnumerable<MethodInfo> ProcessAssembly(string assemblyPath)
         {
-            AppDomain.CurrentDomain.AssemblyResolve += CurrentDomain_AssemblyResolve;
             Assembly.Load(File.ReadAllBytes(Environment.CurrentDirectory + $"/Atrapalhancias/AtrapalhanciasBase.dll"));
             var atrapalhanciaAssembly = Assembly.Load(File.ReadAllBytes(assemblyPath));
 
-            var rewards = new Dictionary<string, CreateCustomRewardsRequest>();
+            var atrapalhancias = atrapalhanciaAssembly.ExportedTypes.First(x => x.BaseType?.Name.Equals("BaseAtrapalhanciaGame", StringComparison.OrdinalIgnoreCase) == true);
 
-            var atrapalhancias = atrapalhanciaAssembly.ExportedTypes.First(x => x.BaseType.Name.ToUpper() == "BASEATRAPALHANCIAGAME");
-
-            return atrapalhancias.GetMethods(BindingFlags.Public | BindingFlags.Static).Where(p => p.ReturnType == typeof(Task));
+            return atrapalhancias.GetMethods(BindingFlags.Public | BindingFlags.Static).Where(p => p.ReturnType == typeof(Task) && p.CustomAttributes.Any(x => x.AttributeType.Name is "Atrapalhancia" or "AtrapalhanciaAttribute"));
         }
 
         protected abstract T ParseAtrapalhanciaAssemblies(IEnumerable<MethodInfo> taskMethodInfos);

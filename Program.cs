@@ -1,137 +1,59 @@
-﻿using AtrapalhanciaDatabase.Tables;
+using AtrapalhanciaDatabase.Tables;
 using Headless.AtrapalhanciaHandler;
 using Headless.Shared;
-using Newtonsoft.Json;
-using Shared.JSON;
-using Shared.Utils;
-using System.Collections.Concurrent;
+using Headless.Shared.Providers;
 using TwitchHandler;
 
-namespace JotasAtrapalhanciaPortal
+namespace JotasAtrapalhanciaPortal;
+
+internal static class Program
 {
-    internal class Program
+    private static string? Env(string name) => Environment.GetEnvironmentVariable(name)?.Trim();
+
+    static void Main(string[] args)
     {
-        private static Dictionary<string, Twitch> TwitchListeners = new Dictionary<string, Twitch>();
-        private static TwitchAtrapalhanciaBuilder TwitchAtrapalhanciaBuilder = new TwitchAtrapalhanciaBuilder();
-        private static WebSocketServerManager SocketManager = new WebSocketServerManager();
-
-        private static ConcurrentDictionary<string, User> TwitchUsers = new ConcurrentDictionary<string, User>();
-
-        private static string TwitchSecret = Guid.NewGuid().ToString();
-
-        static void Main(string[] args)
+        bool local = args.Contains("--local", StringComparer.Ordinal);
+        var sockets = new WebSocketServerManager();
+        var router = new LiveEventRouter();
+        var adapters = new Dictionary<string, ILiveProvider>(StringComparer.Ordinal);
+        TwitchChannelSetup? twitch = null;
+        var clientId = Env("ATRA_TWITCH_CLIENT_ID") ?? "fzrpx1kxpqk3cyklu4uhw9q0mpux2y";
+        var clientSecret = "";
+        if (!local)
         {
-            bool localTesting = args.Contains("--local", StringComparer.Ordinal);
-            SocketManager.Initialize(localTesting);
+            clientSecret = Env("ATRA_TWITCH_CLIENT_SECRET") ?? File.ReadAllText("client_secret.txt").Trim();
+            var secret = Env("ATRA_TWITCH_WEBHOOK_SECRET");
+            var bot = Env("ATRA_TWITCH_BOT_ID");
+            var url = Env("ATRA_TWITCH_CALLBACK") ?? "https://api.atrapalhancias.com.br/webhooks/twitch";
+            if (secret is null || secret.Length is < 32 or > 100 || !secret.All(char.IsAscii) ||
+                string.IsNullOrEmpty(bot) || !bot.All(char.IsAsciiDigit) || string.IsNullOrEmpty(clientSecret) ||
+                !Uri.TryCreate(url, UriKind.Absolute, out var callback) || callback.Scheme != "https" ||
+                callback.Port != 443 || callback.Query != "" || callback.Fragment != "" || callback.UserInfo != "" ||
+                !(callback.AbsolutePath.TrimEnd('/') is "/twitch-reward-eventsub" or "/webhooks/twitch"))
+                throw new InvalidOperationException("Configure ATRA_TWITCH_WEBHOOK_SECRET, ATRA_TWITCH_BOT_ID and the HTTPS Twitch callback.");
 
-            HttpServer.OnSocketCreationRequested += HttpServer_OnSocketCreationRequested;
-
-            HttpServer.OnGameConnected += HttpServer_OnGameConnected;
-
-            HttpServer.OnTwitchRewardPayload += HttpServer_OnTwitchRewardPayload;
-
-            HttpServer.Run(localTesting ? null : new FirebaseAuthHandler(),
-                SocketManager.SocketServer, TwitchSecret, localTesting);
-
-            Console.ReadLine();
+            var commands = (Env("ATRA_TWITCH_CHAT_COMMANDS") ?? "jump=jump")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(part => part.Split('=', 2, StringSplitOptions.TrimEntries))
+                .ToDictionary(parts => parts[0], parts => parts.Length == 2 ? parts[1] :
+                    throw new InvalidOperationException("ATRA_TWITCH_CHAT_COMMANDS must be command=effect pairs."), StringComparer.OrdinalIgnoreCase);
+            int min = int.TryParse(Env("ATRA_TWITCH_MIN_BITS"), out int n) && n > 0 ? n : 100;
+            var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            var eventSub = new EventSub(http, clientId, clientSecret, secret, callback, bot);
+            twitch = new(eventSub, http, clientId, clientSecret, commands, Env("ATRA_TWITCH_BITS_EFFECT"), min);
+            adapters.Add(callback.AbsolutePath.TrimEnd('/'), new TwitchAdapter(secret, bot));
         }
 
-        private static void HttpServer_OnTwitchRewardPayload(TwitchRewardPayload payload)
+        sockets.Initialize(local);
+        LiveGameBinding? FindBinding(string portalUserId)
         {
-            TimestampedConsole.Log($"Incoming reward: {JsonConvert.SerializeObject(payload)}");
-            if(TwitchListeners.TryGetValue(payload.Event.BroadcasterUserLogin, out var twitchChannel))
-            {
-                twitchChannel.ChatRewardRedeemed(payload);
-            }
+            var relation = Broadcaster.GetInstance(portalUserId)?.TwitchRelation;
+            if (relation?.AccessToken is null || twitch is null) return null;
+            return new(new LiveChannel("twitch", relation.BroadcasterId),
+                (game, ct) => twitch.PrepareAsync(relation, game, ct));
         }
 
-        private static void HttpServer_OnGameConnected(object? sender, GameConnectedEventArgs args)
-        {
-            var channel = args.ChannelName;
-            var broadcaster_id = args.BroadcasterId;
-            var access_token = args.AccessToken;
-            var route = args.Route;
-
-            try
-            {
-                if (!TwitchListeners.TryGetValue(channel, out var twitchConnection))
-                {
-                    twitchConnection = new Twitch(broadcaster_id, channel, access_token, TwitchSecret); //TODO salt this secret with broadcaster_id?
-
-                    twitchConnection.OnAtrapalhanciaUserCreated += TwitchConnection_OnAtrapalhanciaUserCreated;
-
-                    twitchConnection.Connect();
-                    TwitchListeners.Add(channel, twitchConnection);
-                }
-
-                var dbRewards = TwitchReward.GetRewardsByChannelName(channel);
-
-                TimestampedConsole.Log($"Deleting {channel} rewards on connect");
-                foreach (var reward in dbRewards)
-                {
-                    if (TwitchListeners[channel].DeleteRedeemReward(reward.Id).GetAwaiter().GetResult())
-                    {
-                        reward.Delete();
-                    }
-                }
-
-                var atrapalhancias = TwitchAtrapalhanciaBuilder.BuildAtrapalhanciasFromFile(Path.Combine(Environment.CurrentDirectory, "Atrapalhancias", $"{args.Game}.dll"));
-                var rewards = TwitchListeners[channel].CreateRedeemRewardsAsync(atrapalhancias).GetAwaiter().GetResult();
-                //TODO se esse createredeem quebrar ele fica no loop infinito kkkkk. Acho que dá até pra resolver pegando tudo e deletando por nome?
-
-                foreach (var rewardResponse in rewards)
-                {
-                    var reward = rewardResponse.Data.First();
-                    var relation = TwitchRelation.GetInstance(channel);
-
-                    if (relation == null) break;
-
-                    TwitchReward.Create(reward.Id, reward.Title, relation.Id);
-                }
-            }
-            catch (TwitchLib.Api.Core.Exceptions.BadRequestException e)
-            {
-                TimestampedConsole.Log($"{channel} twitch connection failed! ({e.Message})");
-                throw;
-            }
-
-            TimestampedConsole.Log($"{args.Route} sendToBroadcaster registered!");
-        }
-
-        private static void HttpServer_OnSocketCreationRequested(object? sender, string guid)
-        {
-            var gameBehavior = new GameBehavior($"/channel/{guid}");
-
-            gameBehavior.OnConnectionClosed += GameBehavior_OnConnectionClosed;
-
-            SocketManager.SocketServer.AddService(gameBehavior);
-        }
-
-        private static void GameBehavior_OnConnectionClosed(object? sender, EventArgs e)
-        {
-            var gameBehavior = sender as GameBehavior;
-
-            TimestampedConsole.Log($"{gameBehavior.ChannelName ?? gameBehavior.Route} disconnected!");
-
-            if (gameBehavior.ChannelName != null)
-            {
-
-                if (TwitchListeners.ContainsKey(gameBehavior.ChannelName))
-                {
-                    TwitchListeners[gameBehavior.ChannelName].Dispose();
-                    TwitchListeners.Remove(gameBehavior.ChannelName);
-                    TimestampedConsole.Log($"Deleting {gameBehavior.ChannelName} rewards");
-                    TwitchReward.DeleteRewardsByChannelName(gameBehavior.ChannelName);
-                }
-            }
-        }
-
-        private static void TwitchConnection_OnAtrapalhanciaUserCreated(object? sender, User user)
-        {
-            var twitchListener = (Twitch)sender;
-            user.LoadAtrapalhanciaSender((string message) => SocketManager.SocketServer.BroadcastServiceAsync($"{twitchListener.ChannelName}", message));
-
-            TwitchUsers[user.UserName] = user;
-        }
+        HttpServer.Run(local ? null : new FirebaseAuthHandler(), sockets.SocketServer, adapters, router,
+            local ? null : FindBinding, clientId, clientSecret, local);
     }
 }

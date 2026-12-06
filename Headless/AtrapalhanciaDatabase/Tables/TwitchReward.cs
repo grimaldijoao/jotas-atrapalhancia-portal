@@ -1,4 +1,4 @@
-﻿using System.Data.SQLite;
+using System.Data.SQLite;
 
 namespace AtrapalhanciaDatabase.Tables
 {
@@ -36,7 +36,7 @@ namespace AtrapalhanciaDatabase.Tables
                     twitchRelationId = reader.GetNullableInt("twitch_relation_id");
 
                     twitchReward.Id = reader.GetString(reader.GetOrdinal("id"));
-                    twitchReward.Name = reader.GetString(reader.GetOrdinal("broadcaster_id"));
+                    twitchReward.Name = reader.GetString(reader.GetOrdinal("name"));
 
                 }
 
@@ -72,7 +72,7 @@ namespace AtrapalhanciaDatabase.Tables
 
             if (result != null)
             {
-                return GetInstance(result.ToString()!);
+                return GetInstance(reward_id);
             }
 
             return null;

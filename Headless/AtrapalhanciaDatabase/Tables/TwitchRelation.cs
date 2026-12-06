@@ -1,4 +1,4 @@
-﻿using System.Data.SQLite;
+using System.Data.SQLite;
 
 namespace AtrapalhanciaDatabase.Tables
 {
@@ -84,9 +84,11 @@ namespace AtrapalhanciaDatabase.Tables
             var result = SQLite.WithConnection((conn) =>
             {
                 using var cmd = new SQLiteCommand(@"
-                    INSERT OR REPLACE INTO Twitch_Relation (broadcaster_id, channel_name, access_token, refresh_token)
-                    VALUES (@broadcaster_id, @channel_name, @access_token, @refresh_token);
-                    SELECT last_insert_rowid();
+                    INSERT INTO Twitch_Relation (broadcaster_id, channel_name, access_token, refresh_token)
+                    VALUES (@broadcaster_id, @channel_name, @access_token, @refresh_token)
+                    ON CONFLICT(broadcaster_id) DO UPDATE SET channel_name = excluded.channel_name,
+                        access_token = excluded.access_token, refresh_token = excluded.refresh_token;
+                    SELECT id FROM Twitch_Relation WHERE broadcaster_id = @broadcaster_id;
                 ", conn);
 
                 cmd.Parameters.AddWithValue("broadcaster_id", broadcaster_id);
@@ -104,6 +106,21 @@ namespace AtrapalhanciaDatabase.Tables
             }
 
             return null;
+        }
+
+        public static bool ReplaceTokens(int id, string previousRefresh, string access, string refresh)
+        {
+            return SQLite.WithConnection(conn =>
+            {
+                using var cmd = new SQLiteCommand(
+                    "UPDATE Twitch_Relation SET access_token = @access, refresh_token = @refresh " +
+                    "WHERE id = @id AND refresh_token = @previous", conn);
+                cmd.Parameters.AddWithValue("id", id);
+                cmd.Parameters.AddWithValue("previous", previousRefresh);
+                cmd.Parameters.AddWithValue("access", access);
+                cmd.Parameters.AddWithValue("refresh", refresh);
+                return cmd.ExecuteNonQuery() == 1;
+            });
         }
 
         public static void UpdateSubscriptionId(string broadcasterId, string subscriptionId)

@@ -1,4 +1,4 @@
-﻿using AtrapalhanciaDatabase;
+using AtrapalhanciaDatabase;
 using AtrapalhanciaDatabase.Tables;
 using Headless.Shared;
 using Headless.Shared.Interfaces;
@@ -10,36 +10,12 @@ using System.Text;
 using AtrapalhanciaHandler;
 using AtrapalhanciaWebSocket;
 using Shared.Utils;
-using AtrapalhanciaHandler.Webhook;
 using Newtonsoft.Json.Linq;
-using Shared.JSON;
+using Headless.Shared.Providers;
+using System.Collections.Concurrent;
 
 namespace Headless.AtrapalhanciaHandler
 {
-    public class GameConnectedEventArgs : EventArgs
-    {
-        private readonly string _broadcasterId;
-        private readonly string _channelName;
-        private readonly string _accessToken;
-        private readonly string _gameName;
-        private readonly string _route;
-
-        public string BroadcasterId => _broadcasterId;
-        public string ChannelName => _channelName;
-        public string AccessToken => _accessToken;
-        public string Game => _gameName;
-        public string Route => _route;
-
-        public GameConnectedEventArgs(string broadcasterId, string channel, string accessToken, string game, string route)
-        {
-            _broadcasterId = broadcasterId;
-            _channelName = channel;
-            _accessToken = accessToken;
-            _gameName += game;
-            _route += route;
-        }
-    }
-
     public class AtrapalhanciaFileUpdateBroadcaster
     {
         FileSystemWatcher watcher = new FileSystemWatcher();
@@ -91,24 +67,42 @@ namespace Headless.AtrapalhanciaHandler
         private readonly bool localTesting;
         private HttpListener? listener;
         private WebSocketServer SocketServer;
-        private string WebhookSecret;
-
-
-        private long requestCount = 0;
-
-        public static event EventHandler<GameConnectedEventArgs>? OnGameConnected;
-        public static event EventHandler<string>? OnSocketCreationRequested;
-        public static event Action<TwitchRewardPayload> OnTwitchRewardPayload;
-
+        private readonly IReadOnlyDictionary<string, ILiveProvider> adapters;
+        private readonly LiveEventRouter router;
+        private readonly Func<string, LiveGameBinding?>? findBinding;
+        private readonly string twitchClientId;
         private readonly string twitch_client_secret;
+        private readonly ConcurrentDictionary<LiveChannel, byte> connecting = new();
 
-        public HttpServer(ITokenDecoder? tokenDecoder, WebSocketServer socketServer, string webhookSecret, bool localTesting = false)
+        public HttpServer(ITokenDecoder? tokenDecoder, WebSocketServer socketServer,
+            IReadOnlyDictionary<string, ILiveProvider> adapters, LiveEventRouter router,
+            Func<string, LiveGameBinding?>? findBinding,
+            string twitchClientId, string twitchClientSecret, bool localTesting = false)
         {
             this.localTesting = localTesting;
             TokenDecoder = localTesting ? null : tokenDecoder ?? throw new ArgumentNullException(nameof(tokenDecoder));
-            twitch_client_secret = localTesting ? string.Empty : File.ReadAllText("client_secret.txt");
+            twitch_client_secret = twitchClientSecret;
+            this.twitchClientId = twitchClientId;
             SocketServer = socketServer;
-            WebhookSecret = webhookSecret;
+            this.adapters = adapters;
+            this.router = router;
+            this.findBinding = findBinding;
+        }
+
+        private static byte[]? ReadWebhookBody(HttpListenerRequest req)
+        {
+            const int maxBytes = 64 * 1024;
+            if (req.ContentLength64 > maxBytes) return null;
+            using var time = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var body = new MemoryStream();
+            var buffer = new byte[4096];
+            while (true)
+            {
+                int read = req.InputStream.ReadAsync(buffer.AsMemory(), time.Token).AsTask().GetAwaiter().GetResult();
+                if (read == 0) return body.ToArray();
+                if (body.Length + read > maxBytes) return null;
+                body.Write(buffer, 0, read);
+            }
         }
 
         private void AddCORSHeaders(HttpListenerResponse resp)
@@ -187,13 +181,8 @@ namespace Headless.AtrapalhanciaHandler
                     HttpListenerRequest req = ctx.Request;
                     HttpListenerResponse resp = ctx.Response;
 
-                    Console.WriteLine("Request #: {0}", ++requestCount);
-                    Console.WriteLine(req.Url.ToString());
-                    Console.WriteLine(req.HttpMethod);
-                    Console.WriteLine(req.UserHostName);
-                    Console.WriteLine(req.UserAgent);
-                    Console.WriteLine();
-
+                    try
+                    {
                     foreach(var bannedHost in bannedHosts)
                     {
                         if(req.Url.ToString().Contains(bannedHost, StringComparison.OrdinalIgnoreCase))
@@ -232,31 +221,24 @@ namespace Headless.AtrapalhanciaHandler
                         return;
                     }
 
-                    if(req.HttpMethod == "POST" && req.Url.AbsolutePath.StartsWith("/twitch-reward-eventsub"))
+                    if (req.HttpMethod == "POST" && adapters.TryGetValue(req.Url!.AbsolutePath.TrimEnd('/'), out var adapter))
                     {
-                        if (req.Headers["Twitch-Eventsub-Message-Type"] == "webhook_callback_verification")
+                        var body = ReadWebhookBody(req);
+                        if (body is null)
                         {
-                            using (var reader = new StreamReader(req.InputStream, req.ContentEncoding))
-                            {
-                                string bodyAsString = reader.ReadToEnd();
-                                var json = JObject.Parse(bodyAsString);
-
-                                if (json.ContainsKey("challenge"))
-                                {
-                                    var challenge = json["challenge"]!.ToString();
-                                    RespondPlainText(ref resp, Encoding.UTF8.GetBytes(challenge));
-
-                                    return;
-                                }
-                            }
+                            resp.StatusCode = 413;
+                            resp.Close();
+                            return;
                         }
-
-                        var webhook = new TwitchWebhookConsumer(WebhookSecret);
-                        var twitchPayload = webhook.HandleRequest(req.Headers, req.InputStream, req.ContentEncoding);
-
-                        OnTwitchRewardPayload.Invoke(twitchPayload);
-
-                        RespondJSON(ref resp, Ok());
+                        var now = DateTimeOffset.UtcNow;
+                        var result = adapter.ReadWebhook(req.Headers, body, now);
+                        if (result.Challenge is not null)
+                            RespondPlainText(ref resp, Encoding.UTF8.GetBytes(result.Challenge));
+                        else
+                        {
+                            resp.StatusCode = result.Event is not null && !router.Offer(result.Event, now) ? 503 : result.Status;
+                            resp.Close();
+                        }
                         return;
                     }
 
@@ -276,18 +258,6 @@ namespace Headless.AtrapalhanciaHandler
                         }
 
                         RespondJSON(ref resp, NotFound(), HttpStatusCode.NotFound);
-                        return;
-                    }
-
-                    if(req.HttpMethod == "POST" && req.Url.AbsolutePath.StartsWith("/tiktok-test"))
-                    {
-                        var requestBody = GetRequestBodyJSON(req);
-                        foreach(var kvp in requestBody)
-                        {
-                            TimestampedConsole.Log($"{kvp.Key} - {kvp.Value}");
-                        }
-
-                        RespondJSON(ref resp, Ok(), HttpStatusCode.OK);
                         return;
                     }
 
@@ -363,28 +333,27 @@ namespace Headless.AtrapalhanciaHandler
                     //    return;
                     //}
 
-                    if(req.HttpMethod == "GET" && req.Url.AbsolutePath.StartsWith("/request-socket"))
+                    if (req.HttpMethod == "GET" && req.Url.AbsolutePath.StartsWith("/request-socket/", StringComparison.Ordinal))
                     {
-                        if(OnSocketCreationRequested == null)
+                        var id = req.Url.AbsolutePath["/request-socket/".Length..];
+                        if (id.Length == 0 || id.Length > 64 || !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
+                            (!localTesting && !Guid.TryParseExact(id, "D", out _) && !Guid.TryParseExact(id, "N", out _)))
                         {
                             RespondJSON(ref resp, NotFound(), HttpStatusCode.NotFound);
                             return;
                         }
-
-                        var connectUrlSplit = string.Join("", req.Url.AbsolutePath.Split("/request-socket").Skip(1)).Split('/').Skip(1);
-                        if (connectUrlSplit.Count() != 1)
+                        var socket = new GameBehavior($"/channel/{id}");
+                        socket.OnConnectionClosed += (_, _) => router.Unbind(socket);
+                        if (!SocketServer.AddService(socket))
                         {
-                            RespondJSON(ref resp, NotFound(), HttpStatusCode.NotFound);
+                            RespondJSON(ref resp, GetJSON(new { error = "Socket unavailable." }), HttpStatusCode.Conflict);
                             return;
                         }
-
-                        var handler = OnSocketCreationRequested;
-                        handler.Invoke(this, connectUrlSplit.ElementAt(0));
                         RespondJSON(ref resp, Ok());
                         return;
                     }
 
-                    if (req.HttpMethod == "POST" && req.Url.AbsolutePath.StartsWith("/twitch/register"))
+                    if (req.HttpMethod == "POST" && req.Url.AbsolutePath.TrimEnd('/') == "/twitch/register")
                     {
                         var requestBody = GetRequestBodyJSON(req);
                         var claims = TokenDecoder!.DecodeToken(requestBody["token"]);
@@ -399,7 +368,7 @@ namespace Headless.AtrapalhanciaHandler
                                 return;
                             }
 
-                            var clientId = "fzrpx1kxpqk3cyklu4uhw9q0mpux2y";
+                            var clientId = twitchClientId;
                             var redirectUri = "https://atrapalhancias.com.br/login/emulator/";
 
                             using var client = new HttpClient();
@@ -417,16 +386,15 @@ namespace Headless.AtrapalhanciaHandler
                             {
                                 twitchResp = client.PostAsync("https://id.twitch.tv/oauth2/token", tokenRequest).GetAwaiter().GetResult();
                             }
-                            catch (Exception ex)
+                            catch (HttpRequestException)
                             {
-                                RespondJSON(ref resp, GetJSON(new { error = "Failed to reach Twitch.", detail = ex.Message }), HttpStatusCode.InternalServerError);
+                                RespondJSON(ref resp, GetJSON(new { error = "Failed to reach Twitch." }), HttpStatusCode.InternalServerError);
                                 return;
                             }
 
                             if (!twitchResp.IsSuccessStatusCode)
                             {
-                                var errBody = twitchResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                                RespondJSON(ref resp, GetJSON(new { error = "Twitch token exchange failed.", twitch = errBody }), HttpStatusCode.Unauthorized);
+                                    RespondJSON(ref resp, GetJSON(new { error = "Twitch token exchange failed." }), HttpStatusCode.Unauthorized);
                                 return;
                             }
 
@@ -436,17 +404,22 @@ namespace Headless.AtrapalhanciaHandler
                             try
                             {
                                 var request = new HttpRequestMessage(HttpMethod.Get, "https://api.twitch.tv/helix/users");
-                                request.Headers.Add("Client-Id", "fzrpx1kxpqk3cyklu4uhw9q0mpux2y");
+                                request.Headers.Add("Client-Id", twitchClientId);
                                 request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tokenData["access_token"].ToString());
                                 
                                 twitchResp = client.SendAsync(request).GetAwaiter().GetResult();
                             }
-                            catch (Exception ex)
+                            catch (HttpRequestException)
                             {
-                                RespondJSON(ref resp, GetJSON(new { error = "Failed to reach Twitch.", detail = ex.Message }), HttpStatusCode.InternalServerError);
+                                RespondJSON(ref resp, GetJSON(new { error = "Failed to reach Twitch." }), HttpStatusCode.InternalServerError);
                                 return;
                             }
 
+                            if (!twitchResp.IsSuccessStatusCode)
+                            {
+                                RespondJSON(ref resp, GetJSON(new { error = "Twitch profile lookup failed." }), HttpStatusCode.Unauthorized);
+                                return;
+                            }
                             var userJSON = twitchResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                             
                             using var doc = JsonDocument.Parse(userJSON);
@@ -455,84 +428,90 @@ namespace Headless.AtrapalhanciaHandler
                             string broadcaster_id = root.GetProperty("data")[0].GetProperty("id").GetString();
                             string login = root.GetProperty("data")[0].GetProperty("login").GetString();
 
-                            var twitchRelation = TwitchRelation.Create(broadcaster_id, login, tokenData["access_token"].ToString(), tokenData["refresh_token"].ToString());
-                            Broadcaster.Create(claims["user_id"], twitchRelation.Id, claims["email"].ToString());
+                            var twitchRelation = TwitchRelation.Create(broadcaster_id, login, tokenData["access_token"].ToString(), tokenData["refresh_token"].ToString())
+                                ?? throw new InvalidOperationException("Twitch relation was not saved.");
+                            Broadcaster.Create(claims["user_id"], twitchRelation.Id, claims.GetValueOrDefault("email") ?? "");
 
                             RespondJSON(ref resp, Ok());
                             return;
                         }
                     }
 
-                    if (req.HttpMethod == "POST" && req.Url.AbsolutePath.StartsWith("/connect"))
+                    if (req.HttpMethod == "POST" && req.Url.AbsolutePath.StartsWith("/connect/", StringComparison.Ordinal))
                     {
-                        var connectUrlSplit = string.Join("", req.Url.AbsolutePath.Split("/connect").Skip(1)).Split('/').Skip(1);
-                        if (connectUrlSplit.Count() != 3)
+                        var parts = req.Url.AbsolutePath["/connect/".Length..].TrimEnd('/').Split('/');
+                        if (parts.Length != 3 || !GameBehavior.IsGameName(parts[1]))
                         {
                             RespondJSON(ref resp, NotFound(), HttpStatusCode.NotFound);
                             return;
                         }
-                        var socketId = connectUrlSplit.ElementAt(0);
-                        var game = connectUrlSplit.ElementAt(1);
-                        var guid = connectUrlSplit.ElementAt(2);
 
                         var requestBody = GetRequestBodyJSON(req);
                         var claims = TokenDecoder!.DecodeToken(requestBody["token"]);
-
-                        var broadcaster = Broadcaster.GetInstance(claims["user_id"]);
-
-                        if (broadcaster == null || broadcaster.TwitchRelation == null || broadcaster.TwitchRelation.AccessToken == null)
+                        var binding = findBinding?.Invoke(claims["user_id"]);
+                        if (binding is null)
                         {
                             RespondJSON(ref resp, GetJSON(new { code = "twitch-login" }), HttpStatusCode.Unauthorized);
                             return;
                         }
 
-                        var channel = broadcaster.TwitchRelation.ChannelName;
-                        var broadcasterId = broadcaster.TwitchRelation.BroadcasterId;
-                        var accessToken = broadcaster.TwitchRelation.AccessToken;
-
-                        var localIp = ((IPEndPoint)req.RemoteEndPoint!).Address;
-                        if (IPAddress.IsLoopback(localIp))
+                        // v2 clients may include a second identifier in their login redirect. Only a
+                        // real offered game route may be claimed; never fall back to a shared IP.
+                        var gameSocket = SocketServer.Find($"/channel/{parts[0]}") as GameBehavior;
+                        var alternate = SocketServer.Find($"/channel/{parts[2]}") as GameBehavior;
+                        var socket = gameSocket ?? alternate;
+                        if (socket is null || (gameSocket is not null && alternate is not null && alternate != gameSocket) ||
+                            !socket.TryClaim(parts[1]))
                         {
-                            localIp = IPAddress.Loopback;
+                            RespondJSON(ref resp, GetJSON(new { code = "session-not-found" }), HttpStatusCode.Conflict);
+                            return;
                         }
 
-                        var ip = req.Headers["X-Forwarded-For"] ?? localIp.ToString();
-
-                        if (SocketServer.ConnectionExists(ip))
+                        var channel = binding.Channel;
+                        if (!connecting.TryAdd(channel, 0))
                         {
-                            if(OnGameConnected != null)
+                            socket.ReleaseClaim();
+                            RespondJSON(ref resp, GetJSON(new { code = "channel-connecting" }), HttpStatusCode.Conflict);
+                            return;
+                        }
+
+                        try
+                        {
+                            if (router.HasSession(channel))
                             {
-                                try
-                                {
-                                    var handler = OnGameConnected;
-                                    handler.Invoke(this, new GameConnectedEventArgs(broadcasterId, channel, accessToken, game, SocketServer.GetConnection(ip).Behavior.Route));
-                            
-                                }
-                                catch (Exception e)
-                                {
-                                    RespondJSON(ref resp, GetJSON(new { code = "twitch-login" }), HttpStatusCode.Unauthorized);
-                                    return;
-                                }
+                                socket.ReleaseClaim();
+                                RespondJSON(ref resp, GetJSON(new { code = "channel-connected" }), HttpStatusCode.Conflict);
+                                return;
                             }
-
-                            var BroadcasterSocket = ((GameBehavior)(SocketServer.GetConnection(ip).Behavior));
-                            BroadcasterSocket.ChannelName = channel;
-                            SocketServer.AddServiceAlias(BroadcasterSocket.Route, channel);
-
-                            SocketServer.SendMessageAsync(ip, "authenticated").GetAwaiter().GetResult();
+                            using var time = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                            var triggers = binding.PrepareAsync(parts[1], time.Token).GetAwaiter().GetResult();
+                            if (!ReferenceEquals(SocketServer.Find(socket.Route), socket)) throw new InvalidOperationException("Game disconnected.");
+                            router.Bind(channel, socket, triggers);
+                            socket.SendMessageAsync("authenticated").GetAwaiter().GetResult();
+                            router.Activate(channel, socket);
                             RespondJSON(ref resp, Encoding.UTF8.GetBytes("Connected!"));
-                            return;
                         }
-                        else
+                        catch (Exception e)
                         {
-                            RespondJSON(ref resp, Encoding.UTF8.GetBytes("Session not found!"), HttpStatusCode.InternalServerError);
-                            return;
+                            router.Unbind(socket);
+                            socket.ReleaseClaim();
+                            Console.WriteLine($"Could not bind {channel.Provider} channel {channel.Id}: {e.GetType().Name}");
+                            RespondJSON(ref resp, GetJSON(new { code = "twitch-setup-failed", error = "Confira os escopos da Twitch e o log do servidor." }), HttpStatusCode.BadGateway);
                         }
+                        finally { connecting.TryRemove(channel, out _); }
+                        return;
                     }
 
                     RespondJSON(ref resp, NotFound(), HttpStatusCode.NotFound);
                     return;
 
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"HTTP request failed: {ex.GetType().Name}");
+                        try { resp.StatusCode = ex is OperationCanceledException ? 408 : 400; resp.Close(); }
+                        catch (Exception closeError) when (closeError is ObjectDisposedException or HttpListenerException) { }
+                    }
                 }).Start();
             }
 
@@ -550,9 +529,13 @@ namespace Headless.AtrapalhanciaHandler
             listener = null;
         }
 
-        public static void Run(ITokenDecoder? tokenDecoder, WebSocketServer socketServer, string webhookSecret, bool localTesting = false)
+        public static void Run(ITokenDecoder? tokenDecoder, WebSocketServer socketServer,
+            IReadOnlyDictionary<string, ILiveProvider> adapters, LiveEventRouter router,
+            Func<string, LiveGameBinding?>? findBinding,
+            string twitchClientId, string twitchClientSecret, bool localTesting = false)
         {
-            using (HttpServer server = new HttpServer(tokenDecoder, socketServer, webhookSecret, localTesting))
+            using (HttpServer server = new HttpServer(tokenDecoder, socketServer, adapters, router,
+                findBinding, twitchClientId, twitchClientSecret, localTesting))
             {
                 server.listener = new HttpListener();
                 string listenUrl = localTesting ? "http://127.0.0.1:18000/" : url;
